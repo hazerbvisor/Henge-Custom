@@ -37,4 +37,8 @@ target_compile_options(henge-translation PRIVATE -Wall -Wextra)
 add_executable(henge-aot main.c)
 target_link_libraries(henge-aot PRIVATE henge-translation)
 target_compile_definitions(henge-aot PRIVATE _POSIX_C_SOURCE=200809L)
+if (APPLE)
+    # Darwin keeps the sysconf CPU-count keys outside the POSIX namespace.
+    target_compile_definitions(henge-aot PRIVATE _DARWIN_C_SOURCE)
+endif()
 target_compile_options(henge-aot PRIVATE -Wall -Wextra)

@@ -55,7 +55,7 @@ static int compile_block(int argc, char **argv) {
 static int compile_profile(int argc, char **argv) {
     if (argc < 4) return -1;
     long online = sysconf(_SC_NPROCESSORS_ONLN);
-    unsigned jobs = online > 0 && online <= 64 ? (unsigned)online : 1;
+    unsigned jobs = online < 1 ? 1 : online > 64 ? 64 : (unsigned)online;
     size_t budget = HV_AOT_DISK_DEFAULT;
     int compress = 0;
     for (int i = 4; i < argc; i++) {
