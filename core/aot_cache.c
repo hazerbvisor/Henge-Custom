@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <zlib.h>
 
 #ifndef HV_TRANSLATOR_BUILD
@@ -13,6 +14,8 @@
 #define ENTRY_BYTES 36u
 #define RELOC_BYTES 12u
 #define CHECKSUM_BYTES 8u
+#define ADDRESS_BITS 17u
+#define ADDRESS_MASK ((1u << ADDRESS_BITS) - 1)
 #define FNV_OFFSET UINT64_C(14695981039346656037)
 #define FNV_PRIME UINT64_C(1099511628211)
 
@@ -28,8 +31,10 @@ typedef struct {
 
 struct HvAotFile {
     uint8_t *bytes;
+    size_t mapped_bytes;
     Entry *entries;
     uint32_t count;
+    uint64_t addresses[(1u << ADDRESS_BITS) / 64u];
 };
 
 static uint32_t get32(const uint8_t *p) {
@@ -152,6 +157,29 @@ static int compare(const void *a, const void *b) {
     return 0;
 }
 
+/* Most first-seen PCs have no disk entry. Two bits avoid searching the
+   sorted index on those misses. Exact key and guest checks still follow. */
+static uint64_t address_hash(uint64_t va, uint32_t flags) {
+    uint64_t key = va ^ va >> 29 ^ (uint64_t)flags << 20;
+    return key * UINT64_C(0x9e3779b97f4a7c15);
+}
+
+static void add_address(HvAotFile *file, const Entry *entry) {
+    uint64_t hash = address_hash(entry->va, entry->flags);
+    uint32_t a = (uint32_t)(hash >> (64 - ADDRESS_BITS));
+    uint32_t b = (uint32_t)(hash >> 23) & ADDRESS_MASK;
+    file->addresses[a >> 6] |= UINT64_C(1) << (a & 63);
+    file->addresses[b >> 6] |= UINT64_C(1) << (b & 63);
+}
+
+static int maybe_has_address(const HvAotFile *file, uint64_t va, uint32_t flags) {
+    uint64_t hash = address_hash(va, flags);
+    uint32_t a = (uint32_t)(hash >> (64 - ADDRESS_BITS));
+    uint32_t b = (uint32_t)(hash >> 23) & ADDRESS_MASK;
+    return (file->addresses[a >> 6] >> (a & 63) & 1u) &&
+           (file->addresses[b >> 6] >> (b & 63) & 1u);
+}
+
 static int parse(HvAotFile *file, size_t length, int local) {
     if (length < HV_AOT_OVERHEAD) return -1;
     const uint8_t *p = file->bytes, *end = p + length - CHECKSUM_BYTES;
@@ -191,6 +219,7 @@ static int parse(HvAotFile *file, size_t length, int local) {
                 (kind == HV_RELOC_PCREL ? target >= words : target != 0))
                 return -1;
         }
+        add_address(file, e);
         p += body;
     }
     if (p != end) return -1;
@@ -236,6 +265,12 @@ int hv_aot_compress(FILE *source, FILE *destination) {
     return failed ? -1 : 0;
 }
 
+static void release_bytes(HvAotFile *file) {
+    if (file->mapped_bytes) munmap(file->bytes, file->mapped_bytes);
+    else free(file->bytes);
+    file->mapped_bytes = 0;
+}
+
 static int unpack(HvAotFile *file, size_t *size) {
     if (memcmp(file->bytes, compressed_magic, 8) != 0) return 0;
     uint64_t length = get64(file->bytes + 8);
@@ -249,7 +284,7 @@ static int unpack(HvAotFile *file, size_t *size) {
         free(decoded);
         return -1;
     }
-    free(file->bytes);
+    release_bytes(file);
     file->bytes = decoded;
     *size = (size_t)length;
     return 0;
@@ -265,9 +300,23 @@ static HvAotFile *open_cache(const char *path, size_t limit, int local) {
         file = calloc(1, sizeof *file);
         if (file) {
             size_t decoded = (size_t)size;
-            file->bytes = malloc(decoded);
-            if (!file->bytes || fread(file->bytes, 1, decoded, stream) != decoded ||
-                unpack(file, &decoded) != 0 || parse(file, decoded, local) != 0) {
+            if (local) {
+                /* The app atomically replaces or unlinks private files. Neither
+                   operation can truncate the inode backing this mapping. */
+                void *mapped = mmap(NULL, decoded, PROT_READ, MAP_PRIVATE, fileno(stream), 0);
+                if (mapped != MAP_FAILED) {
+                    file->bytes = mapped;
+                    file->mapped_bytes = decoded;
+                }
+            }
+            if (!file->bytes) {
+                file->bytes = malloc(decoded);
+                if (file->bytes && fread(file->bytes, 1, decoded, stream) != decoded) {
+                    free(file->bytes);
+                    file->bytes = NULL;
+                }
+            }
+            if (!file->bytes || unpack(file, &decoded) != 0 || parse(file, decoded, local) != 0) {
                 hv_aot_close(file);
                 file = NULL;
             }
@@ -288,7 +337,7 @@ HvAotFile *hv_aot_open_private(const char *path, size_t limit) {
 void hv_aot_close(HvAotFile *file) {
     if (!file) return;
     free(file->entries);
-    free(file->bytes);
+    release_bytes(file);
     free(file);
 }
 
@@ -333,6 +382,7 @@ int hv_aot_verify_file(HvAotFile *file) {
 
 int hv_aot_lookup(const HvAotFile *file, uint64_t va, uint32_t flags, const uint32_t *guest,
                   uint32_t avail, HvPortableBlock *image) {
+    if (!maybe_has_address(file, va, flags)) return 0;
     Entry key = {.va = va, .flags = flags};
     uint32_t lo = 0, hi = file->count;
     while (lo < hi) {
