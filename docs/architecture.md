@@ -46,6 +46,9 @@ between the ones that are.
 
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
+The [experimental portable translation cache](translation-aot.md) reuses this
+translator for Termux-compiled blocks and shutdown persistence.
+
 ## Device model
 
 The machine follows the memory map and devices of QEMU's open-source `vmapple`

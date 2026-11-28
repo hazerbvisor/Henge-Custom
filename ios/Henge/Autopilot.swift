@@ -20,6 +20,7 @@ import UIKit
 ///   env NAME [VALUE]   set (or unset) an engine environment setting for the next Mac started
 ///   balloon MB         ask the Mac for that much of its memory back (HV_BALLOON set), log what it gave
 ///   snap [NAME]        the Mac's screen (1920x1080) into Documents/NAME.jpg (snap.jpg)
+///   bench SCENARIO TRIAL METRIC PHASE   capture a benchmark marker and translation counters
 ///   log TEXT           a marker in henge.log
 ///   stop               stop the Mac
 ///   exit               quit Henge
@@ -99,6 +100,19 @@ enum Autopilot {
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 henge_vm_mouse_button(0, 0)
             }
+        case "bench":
+            let fields = arg.split(separator: " ")
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+            guard fields.count == 4, fields.allSatisfy({ $0.unicodeScalars.allSatisfy { allowed.contains($0) } }),
+                  ["start", "end"].contains(String(fields[3])) else {
+                HengeLog.log("autopilot", "bench wants SCENARIO TRIAL METRIC start|end")
+                return
+            }
+            var stats = HengeTranslationStatistics()
+            henge_vm_translation_statistics(&stats)
+            HengeLog.log("translation-bench", "\(fields.joined(separator: " ")) \(ProcessInfo.processInfo.systemUptime)"
+                         + " \(stats.boot_seconds) \(stats.jit_seconds) \(stats.import_seconds) \(stats.load_seconds)"
+                         + " \(stats.host_cpu_percent) \(stats.aot_hits) \(stats.aot_probes)")
         case "pointer":
             var px: Int32 = 0, py: Int32 = 0
             let rc = henge_vm_pointer(&px, &py)

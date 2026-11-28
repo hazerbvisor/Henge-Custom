@@ -1,0 +1,43 @@
+name: Portable translation
+
+on:
+  push:
+    paths: ['core/**', 'host/enter.S', 'host/jit_region.*', 'tests/aot/**', 'tools/aot/**', 'Makefile', '.github/workflows/portable-translation.yml']
+  pull_request:
+    paths: ['core/**', 'host/enter.S', 'host/jit_region.*', 'tests/aot/**', 'tools/aot/**', 'Makefile', '.github/workflows/portable-translation.yml']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  translation:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux compiler dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build zlib1g-dev
+      - name: Install Ninja on macOS
+        if: runner.os == 'macOS'
+        run: command -v ninja || brew install ninja
+      - name: Build and check the portable compiler
+        run: |
+          CC=clang ./tools/aot/build-termux.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/aot/test-compiler.py build/aot/henge-aot
+      - name: Run translated blocks on ARM64
+        if: runner.arch == 'ARM64'
+        run: ./tests/aot/test-runtime.sh
+      - name: Retest the stock runtime on Apple silicon
+        if: runner.os == 'macOS'
+        run: |
+          make -j3 build/test_jit build/test_mem build/test_exc build/test_mmu
+          ulimit -s 65520
+          for test in jit mem exc mmu; do
+            "build/test_$test"
+          done

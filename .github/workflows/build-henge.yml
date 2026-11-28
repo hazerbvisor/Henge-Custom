@@ -1,6 +1,6 @@
 # .github/workflows/build-henge.yml
 #
-# Builds a Henge.ipa from your fork's main branch on a GitHub-hosted macOS
+# Builds a Henge.ipa from the selected ref on a GitHub-hosted macOS
 # runner, no Mac needed. Free on a PUBLIC repo: public repos get unlimited
 # minutes on hosted runners, including macOS. On a private repo, macOS minutes
 # bill at 10x, so the free tier's ~2000 min/month is only ~200 macOS minutes.
@@ -65,6 +65,13 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             rustup target add aarch64-apple-ios
           }
+
+      - name: Check portable translation on Apple silicon
+        working-directory: Henge
+        run: |
+          CC=clang ./tools/aot/build-termux.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/aot/test-compiler.py build/aot/henge-aot
+          ./tests/aot/test-runtime.sh
 
       # build_ios.sh builds from third_party/build/<name>; the sources are
       # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
