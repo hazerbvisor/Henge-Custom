@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "machine.h"
+#include "portable_block.h"
 
 /* What a block passes to hv_helper. Lives in the block's literal pool. */
 typedef struct HvHelperInfo {
@@ -26,8 +27,6 @@ enum {
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
 };
 
-#define HV_MAX_BLOCK_INSNS 128
-
 /* Translates guest code starting at b->va (b->pa, b->flags filled in) into the
    machine's JIT region. `code` is the host copy of the guest instructions and
    `avail` how many may be read before the end of the guest page.
@@ -39,6 +38,8 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_last_words(void);
+/* Place an already verified portable block in the shared JIT region. */
+int hv_translate_place_portable(HvMachine *m, HvBlock *b, HvPortableBlock *image);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 

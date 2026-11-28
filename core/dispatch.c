@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "aot_cache.h"
 #include "exception.h"
 #include "memop.h"
 #include "mmu.h"
@@ -123,6 +124,22 @@ static void block_dump(const HvBlock *b, const uint32_t *code) {
     pthread_mutex_unlock(&mu);
 }
 
+static int try_aot(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    /* The debugger's stop PCs must remain dispatcher boundaries. */
+    for (uint32_t i = 1; i < avail && i < HV_MAX_BLOCK_INSNS; i++) {
+        uint64_t pc = b->va + i * 4u;
+        if (pc == m->stop_pc || pc == m->stop_pc2) {
+            avail = i;
+            break;
+        }
+    }
+    HvPortableBlock image;
+    int found = hv_aot_lookup(m->aot, b->va, b->flags, code, avail, &image);
+    if (found < 0) __atomic_add_fetch(&m->aot_rejections, 1, __ATOMIC_RELAXED);
+    if (found <= 0) return 0;
+    return hv_translate_place_portable(m, b, &image) == 0 ? 1 : -1;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
@@ -156,7 +173,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
-    int failed = hv_translate_emit(m, &nb, code, avail) != 0;
+    size_t used0 = m->jit.used;
+    int aot = m->aot && !m->trace ? try_aot(m, &nb, code, avail) : 0;
+    int failed = !aot && hv_translate_emit(m, &nb, code, avail) != 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     if (failed) goto flush_unlocked;
     if (m->stats_interval) {
@@ -164,15 +183,14 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.translated_insns += nb.ninsns;
     }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
-    size_t used0 = m->jit.used;
-    if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+    if (aot < 0 || (!aot && hv_translate_place(m, &nb) != 0)) { /* JIT region full: start over */
         pthread_mutex_lock(&m->tr_mu);
         m->stats.flush_full++;
         goto flush;
     }
     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
-    block_dump(&nb, code);
+    if (!aot) block_dump(&nb, code);
     /* ...then take the lock only to publish it. */
     if (pthread_mutex_trylock(&m->tr_mu) != 0) {
         uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -195,6 +213,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = &m->blocks[m->nblocks];
     *b = nb;
     m->stats.translations++;
+    if (aot) __atomic_add_fetch(&m->aot_hits, 1, __ATOMIC_RELAXED);
     if (m->stats_interval) {
         m->stats.translated_words += m->jit.used - used0;
         static uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* was this code translated before? (hashed, so approximate) */
@@ -1029,6 +1048,10 @@ static int run_loop(HvCpu *cpu, int one) {
             fprintf(stderr, "hengevm: cannot translate block at %llx\n", (unsigned long long)cpu->pc);
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
+        }
+        if (m->aot && b->gen != __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE)) {
+            pending_chain = NULL;
+            continue;
         }
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */

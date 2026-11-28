@@ -215,6 +215,8 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
+struct HvAotFile;
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -224,6 +226,8 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
+    struct HvAotFile *aot;
+    uint64_t aot_hits, aot_rejections;
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
@@ -306,6 +310,9 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
     return NULL;
 }
+
+/* Load before starting any vCPUs. The cache is immutable for that session. */
+int hv_machine_load_aot(HvMachine *m, const char *path, size_t limit);
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */

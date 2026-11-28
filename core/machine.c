@@ -1,3 +1,4 @@
+#include "aot_cache.h"
 #include "machine.h"
 
 #include <mach/mach.h>
@@ -371,7 +372,26 @@ void hv_machine_wake(HvMachine *m) {
     if (m->cpu) hv_cpu_wake(m->cpu);
 }
 
+int hv_machine_load_aot(HvMachine *m, const char *path, size_t limit) {
+#if defined(__arm64e__)
+    /* The current assembly thunks use raw indirect branches. An arm64e
+       process needs a separately verified entry and helper ABI. */
+    (void)m;
+    (void)path;
+    (void)limit;
+    return -1;
+#else
+    HvAotFile *file = hv_aot_open(path, limit);
+    if (!file) return -1;
+    hv_aot_close(m->aot);
+    m->aot = file;
+    return 0;
+#endif
+}
+
 void hv_machine_free(HvMachine *m) {
+    hv_aot_close(m->aot);
+    m->aot = NULL;
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
