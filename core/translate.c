@@ -1990,11 +1990,18 @@ static int portable_insn(uint32_t insn) {
     case HV_INSN_PCREL:
     case HV_INSN_BRANCH:
     case HV_INSN_BRANCH_REG:
-    case HV_INSN_LOAD_LITERAL:
-    case HV_INSN_MEMORY:
     case HV_INSN_PREFETCH:
     case HV_INSN_PAC:
         return 1;
+    case HV_INSN_LOAD_LITERAL:
+    case HV_INSN_MEMORY: {
+        HvMemOp op;
+        if (hv_mem_decode(insn, &op) != 0) return 0;
+        /* Keep ordered, exclusive and atomic accesses on the stock path.
+           Their fast lowering can differ from generic C emulation. */
+        return op.kind != HV_MEM_ORDERED && op.kind != HV_MEM_EXCL &&
+               op.kind != HV_MEM_CAS && op.kind != HV_MEM_CASP && op.kind != HV_MEM_ATOMIC;
+    }
     default:
         return 0;
     }
@@ -2187,7 +2194,8 @@ int hv_translate_place_portable(HvMachine *m, HvBlock *b, HvPortableBlock *image
         }
     }
     hv_jit_write(&m->jit, hot, image->words, image->nhot * 4);
-    hv_jit_write(&m->jit, cold, image->words + image->nhot, image->ncold * 4);
+    if (image->ncold)
+        hv_jit_write(&m->jit, cold, image->words + image->nhot, image->ncold * 4);
     hv_jit_finish2(&m->jit, hot, image->nhot, cold, image->ncold);
     b->code = hot;
     b->ninsns = image->ninsns;
@@ -2226,7 +2234,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
         if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
-        if (m && m->stats_interval) m->stats.chained_early++;
+        if (m->stats_interval) m->stats.chained_early++;
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);

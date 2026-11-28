@@ -50,6 +50,7 @@ typedef struct HvBlock {
     uint64_t pg;
     uint32_t *code;
     struct HvBlock *next;
+    uint32_t imported;   /* resolved from a verified disk entry */
     uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
 } HvBlock;
 
@@ -216,6 +217,12 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
 struct HvAotFile;
+struct HvProfile;
+
+typedef struct HvTranslationStats {
+    uint64_t lookups, resident_jit_hits, resident_aot_hits, aot_probes;
+    uint64_t jit_ticks, import_ticks, invalidations, block_count, first_el0_tick;
+} HvTranslationStats;
 
 typedef struct HvMachine {
     int locks_initialized;
@@ -226,7 +233,10 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
-    struct HvAotFile *aot;
+    struct HvAotFile *aot, *persistent_aot;
+    struct HvProfile *translation_profile;
+    int translation_diagnostics;
+    HvTranslationStats translation_stats;
     uint64_t aot_hits, aot_rejections;
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
@@ -313,6 +323,9 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 
 /* Load before starting any vCPUs. The cache is immutable for that session. */
 int hv_machine_load_aot(HvMachine *m, const char *path, size_t limit);
+/* App-private destinations for previously verified or internally generated code. */
+int hv_machine_load_verified_aot(HvMachine *m, const char *path, size_t limit);
+int hv_machine_load_persistent(HvMachine *m, const char *path, size_t limit);
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */

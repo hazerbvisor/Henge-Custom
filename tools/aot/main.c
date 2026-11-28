@@ -1,9 +1,10 @@
-#include "aot_cache.h"
+#include "aot_profile.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int number(const char *s, uint64_t max, uint64_t *value) {
     if (!*s || *s == '-') return -1;
@@ -51,11 +52,51 @@ static int compile_block(int argc, char **argv) {
     return 0;
 }
 
+static int compile_profile(int argc, char **argv) {
+    if (argc < 4) return -1;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned jobs = online > 0 && online <= 64 ? (unsigned)online : 1;
+    size_t budget = HV_AOT_DISK_DEFAULT;
+    int compress = 0;
+    for (int i = 4; i < argc; i++) {
+        uint64_t value;
+        if (strcmp(argv[i], "--compress") == 0) compress = 1;
+        else if (strcmp(argv[i], "--jobs") == 0 && i + 1 < argc &&
+                 number(argv[++i], 64, &value) == 0 && value) jobs = (unsigned)value;
+        else if (strcmp(argv[i], "--max-mib") == 0 && i + 1 < argc &&
+                 number(argv[++i], HV_AOT_DISK_MAX >> 20, &value) == 0 && value) budget = (size_t)value << 20;
+        else return -1;
+    }
+    uint32_t count;
+    HvProfileRecord *records = hv_profile_read(argv[2], &count);
+    if (!records) {
+        fprintf(stderr, "henge-aot: invalid or incompatible profile: %s\n", argv[2]);
+        return 1;
+    }
+    int written = hv_aot_compile_profile(records, count, argv[3], budget, jobs, compress);
+    free(records);
+    if (written < 0) {
+        fprintf(stderr, "henge-aot: could not write %s\n", argv[3]);
+        return 1;
+    }
+    if (!written) {
+        fprintf(stderr, "henge-aot: no eligible blocks fit the cache budget\n");
+        return 1;
+    }
+    printf("Wrote %d portable blocks from %" PRIu32 " profile records\n", written, count);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "block") == 0) {
         int rc = compile_block(argc, argv);
         if (rc >= 0) return rc;
     }
-    fprintf(stderr, "Usage: henge-aot block OUTPUT GUEST_VA FLAGS INSTRUCTION [INSTRUCTION ...]\n");
+    if (argc > 1 && strcmp(argv[1], "profile") == 0) {
+        int rc = compile_profile(argc, argv);
+        if (rc >= 0) return rc;
+    }
+    fprintf(stderr, "Usage: henge-aot block OUTPUT GUEST_VA FLAGS INSTRUCTION [INSTRUCTION ...]\n"
+                    "       henge-aot profile INPUT OUTPUT [--jobs N] [--max-mib N] [--compress]\n");
     return 2;
 }

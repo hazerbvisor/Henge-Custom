@@ -1,5 +1,6 @@
-#include "aot_cache.h"
 #include "machine.h"
+
+#include "aot_profile.h"
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -372,26 +373,42 @@ void hv_machine_wake(HvMachine *m) {
     if (m->cpu) hv_cpu_wake(m->cpu);
 }
 
-int hv_machine_load_aot(HvMachine *m, const char *path, size_t limit) {
+static int load_cache(HvAotFile **cache, const char *path, size_t limit, int local) {
 #if defined(__arm64e__)
     /* The current assembly thunks use raw indirect branches. An arm64e
        process needs a separately verified entry and helper ABI. */
-    (void)m;
+    (void)cache;
     (void)path;
     (void)limit;
+    (void)local;
     return -1;
 #else
-    HvAotFile *file = hv_aot_open(path, limit);
+    HvAotFile *file = local ? hv_aot_open_private(path, limit) : hv_aot_open(path, limit);
     if (!file) return -1;
-    hv_aot_close(m->aot);
-    m->aot = file;
+    hv_aot_close(*cache);
+    *cache = file;
     return 0;
 #endif
 }
 
+int hv_machine_load_aot(HvMachine *m, const char *path, size_t limit) {
+    return load_cache(&m->aot, path, limit, 0);
+}
+
+int hv_machine_load_verified_aot(HvMachine *m, const char *path, size_t limit) {
+    return load_cache(&m->aot, path, limit, 1);
+}
+
+int hv_machine_load_persistent(HvMachine *m, const char *path, size_t limit) {
+    return load_cache(&m->persistent_aot, path, limit, 1);
+}
+
 void hv_machine_free(HvMachine *m) {
     hv_aot_close(m->aot);
-    m->aot = NULL;
+    hv_aot_close(m->persistent_aot);
+    hv_profile_destroy(m->translation_profile);
+    m->aot = m->persistent_aot = NULL;
+    m->translation_profile = NULL;
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -487,6 +504,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     r->code_pages[pg] = 0;
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
+    if (m->translation_diagnostics)
+        __atomic_add_fetch(&m->translation_stats.invalidations, 1, __ATOMIC_RELAXED);
     if (hv_smc_counts && pg < hv_smc_pages) {
         hv_smc_counts[pg]++;
         uint64_t caller = hv_self ? hv_self->pc : 0;

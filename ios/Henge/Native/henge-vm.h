@@ -61,6 +61,23 @@ int henge_vm_knob(const char *name, int value);
    and returns how many MB it has handed over, or -1 without a balloon. */
 long henge_vm_balloon(long target_mb);
 
+/* Configure before boot/resume. Mode 0 is stock JIT, 1 persistent, 2 hybrid. */
+void henge_vm_translation_configure(int mode, int profiling, int diagnostics, int compression,
+                                    size_t disk_limit, const char *imported, const char *persistent,
+                                    const char *profile);
+int henge_vm_check_translation_cache(const char *path, size_t disk_limit);
+int henge_vm_export_translation_profile(const char *path);
+
+typedef struct HengeTranslationStatistics {
+    uint64_t dispatcher_lookups, jit_hits, resident_aot_hits, aot_probes, aot_hits;
+    uint64_t validation_failures, invalidations, blocks, executable_bytes, disk_bytes;
+    uint64_t resident_executable_bytes;
+    int resident_available;
+    double jit_seconds, import_seconds, load_seconds, boot_seconds, host_cpu_percent;
+} HengeTranslationStatistics;
+
+void henge_vm_translation_statistics(HengeTranslationStatistics *result);
+
 /* Progress, for the session screen. */
 uint64_t henge_vm_blocks(void);            /* blocks the CPUs entered */
 uint64_t henge_vm_net_frames(int sent);    /* Ethernet frames out (sent = 1) and in */

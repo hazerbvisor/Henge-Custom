@@ -371,7 +371,7 @@ static const char *volatile g_self_route;
 
 const char *henge_ios_jit_self_route(void) { return g_self_route; }
 
-static void henge_ios_jit_release_low_hold(size_t bytes);
+static void henge_ios_jit_release_low_hold(void);
 
 static HengeDualMapping henge_self_dual_mapping(size_t bytes)
 {
@@ -382,7 +382,7 @@ static HengeDualMapping henge_self_dual_mapping(size_t bytes)
     }
     size_t size = (bytes + 0x3fff) & ~(size_t)0x3fff;
     /* No debugger will take the reserved block on this route, and it would keep this mapping out of the low window. */
-    henge_ios_jit_release_low_hold(size);
+    henge_ios_jit_release_low_hold();
 
     /* 1. MAP_JIT: requires dynamic-codesigning. Refused with EPERM elsewhere, harmlessly. */
     uint8_t *rx = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -471,14 +471,14 @@ static HengeDualMapping henge_self_dual_mapping(size_t bytes)
    land in between, which costs nothing until it is touched. It is handed back just before
    the debugger allocates, and the debugger's first-fit allocation takes the hole. */
 #define HENGE_JIT_LOW_LIMIT 0x7000000000ull
-#define HENGE_JIT_HOLD_BYTES ((size_t)3 << 29) /* the largest JITBootstrap.jitBytes (1.5 GB); a 1 GB region takes part of the hole */
+#define HENGE_JIT_HOLD_BYTES ((size_t)3 << 29) /* stock low-address reserve; larger requests need a larger contiguous mapping */
 __attribute__((used, aligned(16384))) static uint8_t g_jit_reserve[HENGE_JIT_HOLD_BYTES + (16u << 10)];
 static bool g_jit_reserve_released;
 
-/* Give the reserved block back for the debugger's allocation, if it is the size asked for. */
-static void henge_ios_jit_release_low_hold(size_t bytes)
+/* Give the reserved block back for the debugger's allocation. */
+static void henge_ios_jit_release_low_hold(void)
 {
-    if (g_jit_reserve_released || bytes > HENGE_JIT_HOLD_BYTES) return;
+    if (g_jit_reserve_released) return;
     vm_address_t start = ((vm_address_t)g_jit_reserve + 16383) & ~(vm_address_t)16383;
     kern_return_t kr = vm_deallocate(mach_task_self(), start, HENGE_JIT_HOLD_BYTES);
     HENGE_LOG("released the reserved block at %#lx for the JIT region: %s", (unsigned long)start, mach_error_string(kr));
@@ -716,7 +716,7 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
      * here, so retry a few times before giving up.
      */
     henge_ios_jit_log_map("before");
-    henge_ios_jit_release_low_hold(bytes);
+    henge_ios_jit_release_low_hold();
     enum { kMaxAttempts = 3 };
     void *rx = NULL;
     for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {

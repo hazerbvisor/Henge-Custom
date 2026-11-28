@@ -5,6 +5,7 @@
 #include "henge-vm.h"
 
 #include <os/proc.h>
+#include <dispatch/dispatch.h>
 #include <TargetConditionals.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aot_profile.h"
 #include "dispatch.h"
 #include "henge-ios-jit.h"
 #include "net_slirp.h"
@@ -21,6 +23,10 @@
 #include "snapshot.h"
 
 #include <fcntl.h>
+#include <limits.h>
+#include <mach/mach_time.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
@@ -35,6 +41,169 @@ static const char *exit_description(void);
 static int lock_running(void);
 /* A Mac app ran through the translation layer in this launch (henge-tl.c): it may have remapped part of the JIT region. */
 _Atomic int henge_tl_ran;
+
+static struct {
+    int mode, profiling, diagnostics, compression;
+    size_t disk_limit;
+    char imported[PATH_MAX], persistent[PATH_MAX], profile[PATH_MAX];
+} translation_options;
+static HengeTranslationStatistics stopped_translation;
+static uint64_t translation_start;
+static double translation_cpu_start, translation_load_seconds;
+
+static size_t cache_bytes(const char *path) {
+    struct stat st;
+    return path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0
+        ? (size_t)st.st_size : 0;
+}
+
+static double process_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void measure_resident_jit(HengeTranslationStatistics *out, const HvJitRegion *region) {
+    size_t bytes = region->capacity * sizeof(uint32_t);
+    long page = sysconf(_SC_PAGESIZE);
+    if (!region->base || !bytes || page <= 0) return;
+    size_t count = (bytes + (size_t)page - 1) / (size_t)page;
+    char *flags = malloc(count);
+    if (!flags) return;
+    if (mincore(region->base, bytes, flags) == 0) {
+        for (size_t i = 0; i < count; i++)
+            if (flags[i] & MINCORE_INCORE) out->resident_executable_bytes += (uint64_t)page;
+        out->resident_available = 1;
+    }
+    free(flags);
+}
+
+static void read_translation_stats(HengeTranslationStatistics *out) {
+    HvMachine *m = hv_vm_machine();
+    const HvTranslationStats *s = &m->translation_stats;
+    *out = (HengeTranslationStatistics){0};
+    if (!m->translation_diagnostics) return;
+#define COUNTER(field) __atomic_load_n(&s->field, __ATOMIC_RELAXED)
+    out->dispatcher_lookups = COUNTER(lookups);
+    out->jit_hits = COUNTER(resident_jit_hits);
+    out->resident_aot_hits = COUNTER(resident_aot_hits);
+    out->aot_probes = COUNTER(aot_probes);
+    out->aot_hits = __atomic_load_n(&m->aot_hits, __ATOMIC_RELAXED);
+    out->validation_failures = __atomic_load_n(&m->aot_rejections, __ATOMIC_RELAXED);
+    out->invalidations = COUNTER(invalidations);
+    out->blocks = COUNTER(block_count);
+    out->import_seconds = (double)COUNTER(import_ticks) / 24e6;
+    out->jit_seconds = (double)COUNTER(jit_ticks) / 24e6;
+    out->load_seconds = translation_load_seconds;
+    uint64_t boot = COUNTER(first_el0_tick);
+#undef COUNTER
+    size_t used = __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
+    size_t cap = m->jit.capacity;
+    out->executable_bytes = (used < cap ? used : cap) * sizeof(uint32_t);
+    measure_resident_jit(out, &m->jit);
+    out->disk_bytes = cache_bytes(translation_options.imported) + cache_bytes(translation_options.persistent);
+    if (boot > translation_start) out->boot_seconds = (double)(boot - translation_start) / 24e6;
+    double wall = (double)(mach_absolute_time() - translation_start) / 24e6;
+    if (wall > 0) out->host_cpu_percent = 100 * (process_seconds() - translation_cpu_start) / wall;
+}
+
+static void start_translation(void) {
+    HvMachine *m = hv_vm_machine();
+    m->translation_diagnostics = translation_options.diagnostics;
+    if (translation_options.mode || translation_options.profiling)
+        m->translation_profile = hv_profile_create();
+    if (m->translation_profile == NULL && (translation_options.mode || translation_options.profiling))
+        fprintf(stderr, "henge: translation profile allocation failed\n");
+    if (!translation_options.mode) return;
+    uint64_t start = mach_absolute_time();
+    size_t limit = translation_options.disk_limit;
+    if (translation_options.mode == 2 && cache_bytes(translation_options.imported)) {
+        if (hv_machine_load_verified_aot(m, translation_options.imported, limit) != 0) {
+            m->aot_rejections++;
+            fprintf(stderr, "henge: the imported translation cache was rejected\n");
+        }
+    }
+    size_t imported = cache_bytes(translation_options.imported);
+    if (cache_bytes(translation_options.persistent) && imported < limit &&
+        hv_machine_load_persistent(m, translation_options.persistent, limit - imported) != 0) {
+        m->aot_rejections++;
+        fprintf(stderr, "henge: the persistent translation cache will be rebuilt\n");
+    }
+    translation_load_seconds = (double)(mach_absolute_time() - start) / 24e6;
+}
+
+static void save_translation(HvProfileRecord *records, uint32_t count) {
+    if (!records) return;
+    if (count && translation_options.profiling && translation_options.profile[0] &&
+        hv_profile_export(records, count, translation_options.profile) != 0)
+        fprintf(stderr, "henge: could not save the translation profile\n");
+    size_t limit = translation_options.disk_limit;
+    size_t imported = cache_bytes(translation_options.imported);
+    if (count && translation_options.mode && translation_options.persistent[0] &&
+        imported < limit && limit - imported >= HV_AOT_OVERHEAD &&
+        hv_aot_compile_profile(records, count, translation_options.persistent,
+                              limit - imported, 1, translation_options.compression) < 0)
+        fprintf(stderr, "henge: could not save the persistent translation cache\n");
+    free(records);
+}
+
+typedef struct {
+    HvProfileRecord *records;
+    uint32_t count;
+} TranslationSave;
+
+static void persist_and_finish(void *opaque) {
+    TranslationSave *pending = opaque;
+    save_translation(pending->records, pending->count);
+    free(pending);
+    pthread_rwlock_wrlock(&api_lock);
+    stopped_translation.disk_bytes = cache_bytes(translation_options.imported) + cache_bytes(translation_options.persistent);
+    state = 2;
+    pthread_rwlock_unlock(&api_lock);
+}
+
+void henge_vm_translation_configure(int mode, int profiling, int diagnostics, int compression,
+                                    size_t limit, const char *imported, const char *persistent,
+                                    const char *profile) {
+    pthread_rwlock_wrlock(&api_lock);
+    if (state == 0 || state == 2) {
+        translation_options.mode = mode == 1 || mode == 2 ? mode : 0;
+        translation_options.profiling = profiling;
+        translation_options.diagnostics = diagnostics;
+        translation_options.compression = compression;
+        translation_options.disk_limit = limit < HV_AOT_DISK_MAX ? limit : HV_AOT_DISK_MAX;
+        snprintf(translation_options.imported, PATH_MAX, "%s", imported ? imported : "");
+        snprintf(translation_options.persistent, PATH_MAX, "%s", persistent ? persistent : "");
+        snprintf(translation_options.profile, PATH_MAX, "%s", profile ? profile : "");
+    }
+    pthread_rwlock_unlock(&api_lock);
+}
+
+int henge_vm_check_translation_cache(const char *path, size_t disk_limit) {
+    HvAotFile *f = hv_aot_open(path, disk_limit);
+    if (!f) return -1;
+    int result = hv_aot_verify_file(f);
+    hv_aot_close(f);
+    return result;
+}
+
+int henge_vm_export_translation_profile(const char *path) {
+    pthread_rwlock_rdlock(&api_lock);
+    uint32_t count = 0;
+    HvProfileRecord *records = (state == 1 || state == 4) && !installer_session && translation_options.profiling
+        ? hv_profile_snapshot(hv_vm_machine()->translation_profile, &count) : NULL;
+    pthread_rwlock_unlock(&api_lock);
+    int rc = count ? hv_profile_export(records, count, path) : -1;
+    free(records);
+    return rc;
+}
+
+void henge_vm_translation_statistics(HengeTranslationStatistics *out) {
+    pthread_rwlock_rdlock(&api_lock);
+    if (state == 1 || state == 4) read_translation_stats(out);
+    else *out = stopped_translation;
+    pthread_rwlock_unlock(&api_lock);
+}
 
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
 static char identity_soc[32], identity_name[32], identity_model[32];
@@ -60,9 +229,24 @@ static void on_exit(int reason) {
     stopped_blocks = hv_vm_machine()->stats.blocks;
     stopped_tx = hv_net_tx_frames;
     stopped_rx = hv_net_rx_frames;
+    uint32_t count = 0;
+    HvProfileRecord *records = NULL;
+    if (!installer_session) {
+        HvMachine *m = hv_vm_machine();
+        read_translation_stats(&stopped_translation);
+        records = hv_profile_snapshot(m->translation_profile, &count);
+    }
     /* The restore stack owns separate USB workers for the installer session.
        Normal guest sessions release everything before another boot is allowed. */
     if (!installer_session) hv_vm_destroy();
+    /* Serialize on the CPU worker after the guest RAM and executable cache
+       have been released. State 3 keeps the options stable until completion. */
+    if (records) {
+        pthread_rwlock_unlock(&api_lock);
+        save_translation(records, count);
+        pthread_rwlock_wrlock(&api_lock);
+        stopped_translation.disk_bytes = cache_bytes(translation_options.imported) + cache_bytes(translation_options.persistent);
+    }
     state = 2;
     fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended, disks flushed%s\n",
             exit_description(), halt, installer_session ? "" : ", machine released");
@@ -190,6 +374,9 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                           int cpus, const char *resume, const char *ident, char *err, size_t errlen) {
     { extern void hv_prof_ios_start(void); hv_prof_ios_start(); }
     if (begin_start(err, errlen)) return -1;
+    translation_start = mach_absolute_time();
+    translation_cpu_start = translation_options.diagnostics ? process_seconds() : 0;
+    translation_load_seconds = 0;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr) {
         snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
@@ -212,6 +399,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
             return failed_start();
         }
     }
+    start_translation();
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
     return started(err, errlen);
 }
@@ -307,10 +495,22 @@ void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);
         if (state == 4) {
+            HvMachine *m = hv_vm_machine();
+            stopped_blocks = m->stats.blocks;
+            stopped_tx = hv_net_tx_frames;
+            stopped_rx = hv_net_rx_frames;
+            read_translation_stats(&stopped_translation);
+            TranslationSave *pending = m->translation_profile ? calloc(1, sizeof *pending) : NULL;
+            if (pending) pending->records = hv_profile_snapshot(m->translation_profile, &pending->count);
             hv_vm_destroy();
             exit_reason = HV_EXIT_HALT;
             exit_outcome = HENGE_VM_OUTCOME_HOST_STOP;
-            state = 2;
+            if (pending) {
+                state = 3;
+                dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pending, persist_and_finish);
+            } else {
+                state = 2;
+            }
             fprintf(stderr, "henge: the paused Mac was stopped and released\n");
         }
         pthread_rwlock_unlock(&api_lock);

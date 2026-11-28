@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "aot_cache.h"
+#include "aot_profile.h"
 #include "exception.h"
 #include "memop.h"
 #include "mmu.h"
@@ -27,6 +27,10 @@ void hv_flush_blocks(HvMachine *m) {
             }
     }
     m->stats.block_flushes++;
+    if (m->translation_diagnostics) {
+        __atomic_add_fetch(&m->translation_stats.invalidations, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->translation_stats.block_count, 0, __ATOMIC_RELAXED);
+    }
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -134,24 +138,47 @@ static int try_aot(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avai
         }
     }
     HvPortableBlock image;
-    int found = hv_aot_lookup(m->aot, b->va, b->flags, code, avail, &image);
+    int found = m->aot ? hv_aot_lookup(m->aot, b->va, b->flags, code, avail, &image) : 0;
     if (found < 0) __atomic_add_fetch(&m->aot_rejections, 1, __ATOMIC_RELAXED);
+    if (found <= 0 && m->persistent_aot) {
+        found = hv_aot_lookup(m->persistent_aot, b->va, b->flags, code, avail, &image);
+        if (found < 0) __atomic_add_fetch(&m->aot_rejections, 1, __ATOMIC_RELAXED);
+    }
     if (found <= 0) return 0;
-    return hv_translate_place_portable(m, b, &image) == 0 ? 1 : -1;
+    size_t capacity = m->jit.capacity;
+    if (m->jit.limit && m->jit.limit < capacity) capacity = m->jit.limit;
+    if (image.nhot + image.ncold > capacity) return 0;
+    if (hv_translate_place_portable(m, b, &image) != 0) return -1;
+    b->imported = 1;
+    return 1;
+}
+
+static void resident_hit(HvMachine *m, const HvBlock *b) {
+    if (m->translation_diagnostics) {
+        uint64_t *counter = b->imported ? &m->translation_stats.resident_aot_hits :
+                                           &m->translation_stats.resident_jit_hits;
+        __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+    }
 }
 
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
+    if (m->translation_diagnostics)
+        __atomic_add_fetch(&m->translation_stats.lookups, 1, __ATOMIC_RELAXED);
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) return c;
+    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) {
+        resident_hit(m, c);
+        return c;
+    }
     uint32_t h = hash_of(va, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, va, pa, flags, gen);
     if (b) {
+        resident_hit(m, b);
         jc[j].va = va, jc[j].b = b;
         return b;
     }
@@ -174,7 +201,16 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
     size_t used0 = m->jit.used;
-    int aot = m->aot && !m->trace ? try_aot(m, &nb, code, avail) : 0;
+    int aot = 0;
+    if ((m->aot || m->persistent_aot) && !m->trace) {
+        uint64_t start = m->translation_diagnostics ? mach_absolute_time() : 0;
+        aot = try_aot(m, &nb, code, avail);
+        if (m->translation_diagnostics) {
+            __atomic_add_fetch(&m->translation_stats.aot_probes, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&m->translation_stats.import_ticks, mach_absolute_time() - start, __ATOMIC_RELAXED);
+        }
+    }
+    uint64_t jit_start = !aot && m->translation_diagnostics ? mach_absolute_time() : 0;
     int failed = !aot && hv_translate_emit(m, &nb, code, avail) != 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     if (failed) goto flush_unlocked;
@@ -188,6 +224,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.flush_full++;
         goto flush;
     }
+    if (jit_start)
+        __atomic_add_fetch(&m->translation_stats.jit_ticks, mach_absolute_time() - jit_start, __ATOMIC_RELAXED);
     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
     if (!aot) block_dump(&nb, code);
@@ -225,6 +263,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
     m->nblocks++;
+    if (m->translation_diagnostics)
+        __atomic_store_n(&m->translation_stats.block_count, (uint64_t)m->nblocks, __ATOMIC_RELAXED);
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
@@ -1049,7 +1089,7 @@ static int run_loop(HvCpu *cpu, int one) {
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
         }
-        if (m->aot && b->gen != __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE)) {
+        if ((m->aot || m->persistent_aot) && b->gen != __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE)) {
             pending_chain = NULL;
             continue;
         }
@@ -1143,6 +1183,19 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+        if (m->translation_diagnostics && !cpu->el &&
+            !__atomic_load_n(&m->translation_stats.first_el0_tick, __ATOMIC_RELAXED)) {
+            uint64_t zero = 0;
+            __atomic_compare_exchange_n(&m->translation_stats.first_el0_tick, &zero,
+                                        mach_absolute_time(), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        }
+        if (m->translation_profile && (cpu->icount <= 512 || !(cpu->icount & 63)) &&
+            b->ninsns <= avail && b->ninsns <= HV_MAX_BLOCK_INSNS) {
+            uint32_t snapshot[HV_MAX_BLOCK_INSNS];
+            memcpy(snapshot, code, b->ninsns * 4u);
+            if (b->gen == __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE))
+                hv_profile_record(m->translation_profile, b->va, b->pa, b->flags, snapshot, b->ninsns);
+        }
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
